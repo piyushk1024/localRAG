@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+.venv/
+env/
+venv/
+*.log
+
+# VSCode
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Streamlit
+.streamlit/config.toml
+
+# Chroma vector store (local database files)
+chroma.db/
+chroma/
+*.chroma
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Dataset output
+evaluation_log.csv
+
+# Ollama (local model cache, if ever included)
+.ollama/
+
+# Other temp or scratch
+*.tmp
+*.bak
