@@ -6,6 +6,7 @@ __pycache__/
 .venv/
 env/
 venv/
+chroma_db/
 *.log
 
 # VSCode
@@ -29,9 +30,19 @@ chroma/
 # Dataset output
 evaluation_log.csv
 
+#rough work lol
+scratch.py
+
+#document folder
+Documents/
+
+#hash pickle
+doc_hash.pkl
+
 # Ollama (local model cache, if ever included)
 .ollama/
 
 # Other temp or scratch
 *.tmp
 *.bak
+.env

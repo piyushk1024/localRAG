@@ -1,104 +1,127 @@
-# 1. Import everything you need
+from dotenv import load_dotenv
+import os
+import hashlib
+import pickle
+
 from langchain_ollama import OllamaLLM, OllamaEmbeddings
-# from langchain.vectorstores import Chroma
-from langchain_community.vectorstores import Chroma
-from langchain.chains import RetrievalQA
+from langchain_chroma import Chroma
 from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.schema import Document
-from datasets import Dataset
+from langchain_community.document_loaders import TextLoader#, PyMuPDFLoader
+from langchain.chains import RetrievalQA
+from langchain.prompts import PromptTemplate
 
 from ragas.llms import LangchainLLMWrapper
 from ragas.embeddings import LangchainEmbeddingsWrapper
 from ragas.metrics import answer_relevancy, faithfulness, context_recall
 from ragas.run_config import RunConfig
 from ragas import evaluate
-
+from datasets import Dataset
 import datetime
 import pandas as pd
-import os
 
-timestamp = datetime.datetime.now().isoformat()
-csv_file = "evaluation_log.csv"
+# ---- Load config ----
+load_dotenv()
+BOOK_PATH = os.getenv("BOOK_PATH")
+DB_DIR = os.getenv("DB_DIR")
+HASH_FILE = os.getenv("HASH_FILE")
+MODEL = os.getenv("MODEL")
+CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", 1000))
+CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", 150))
 
-# 2. Setup LLM + Embeddings
-Model = "llama3.1:8b"#"gemma3:12b-it-qat"
-llm = OllamaLLM(model=Model)
-embeddings = OllamaEmbeddings(model=Model)
+# ---- LLM + Embeddings ----
+llm = OllamaLLM(model=MODEL)
+embeddings = OllamaEmbeddings(model=MODEL)
 
-# 3. Prepare some documents
-texts = [
-    "LangChain is for building LLM apps.",
-    "Ollama lets you run models locally.",
-    "RAG combines retrieval with generation."
-]
+# ---- Hash check ----
+def get_file_hash(file_path):
+    with open(file_path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
 
-# SPLIT & STORE DOCS 
-splitter = RecursiveCharacterTextSplitter(chunk_size=300, chunk_overlap=50)
-docs = []
-for d in texts:
-    docs.extend(splitter.create_documents([d]))
+current_hash = get_file_hash(BOOK_PATH)
+hash_changed = True
+if os.path.exists(HASH_FILE):
+    with open(HASH_FILE, "rb") as f:
+        saved_hash = pickle.load(f)
+        hash_changed = saved_hash != current_hash
 
-# CREATE VECTOR STORE 
-embeddings = OllamaEmbeddings(model=Model)
-db = Chroma.from_documents(docs, embeddings)
+# ---- Load or Build Chroma DB ----
+if not os.path.exists(DB_DIR) or hash_changed:
+    ext = os.path.splitext(BOOK_PATH)[1].lower()
+    loader = TextLoader(BOOK_PATH) #if ext == ".txt" else PyMuPDFLoader(BOOK_PATH)
+    docs = loader.load()
 
-# CREATE RETRIEVER + QA CHAIN 
-retriever = db.as_retriever(search_kwargs={"k": 2})
+    splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+    split_docs = splitter.split_documents(docs)
+
+    db = Chroma.from_documents(split_docs, embeddings, persist_directory=DB_DIR)
+    with open(HASH_FILE, "wb") as f:
+        pickle.dump(current_hash, f)
+else:
+    db = Chroma(persist_directory=DB_DIR, embedding_function=embeddings)
+
+# ---- Build RAG Chain ----
+retriever = db.as_retriever(search_kwargs={"k": 4})
+prompt = PromptTemplate(
+    input_variables=["context", "question"],
+    template="""You are a helpful assistant. Use only the provided context to answer the question.
+If the answer cannot be found in the context, say "I don't know."
+
+Context:
+{context}
+
+Question: {question}
+Answer:"""
+)
+
 qa_chain = RetrievalQA.from_chain_type(
     llm=llm,
     retriever=retriever,
     chain_type="stuff",
+    chain_type_kwargs={"prompt": prompt},
     return_source_documents=True
 )
 
-# ASK A QUESTION 
-# Get both the answer AND the retrieved docs
-# query = "What is RAG?"
-
-result = qa_chain.invoke({"query":"What is RAG?"})
-# print("Q:", query)
-# print("A:", result)
+# ---- Run single query for evaluation ----
+query = "Summarize the document in one line"
+result = qa_chain.invoke({"query": query})
+contexts = [doc.page_content for doc in result["source_documents"]]
 print (result)
+# print (contexts)
 
-# 4. Wrap LLM + embeddings for Ragas
+# ---- Evaluation setup ----
 wrapped_llm = LangchainLLMWrapper(llm)
 wrapped_emb = LangchainEmbeddingsWrapper(embeddings)
-
 metrics = [answer_relevancy, faithfulness, context_recall]
 for m in metrics:
     m.llm = wrapped_llm
     m.embeddings = wrapped_emb
     m.init(RunConfig())
 
-# 5. Build dataset for evaluation
-contexts = [doc.page_content for doc in result["source_documents"]]
-print (contexts)
-
-datasetList = [
-    {
-        "question": result["query"],       
-        "answer": result["result"],        
-        "contexts": contexts,
-        "reference": "RAG is Retrieval-Augmented Generation."  # ground truth
-    }
-]
+# ---- Dataset for RAGAS (manually specify reference answer here) ----
+datasetList = [{
+    "question": "Summarize the document in one line",
+    "answer": result["result"],
+    "contexts": contexts,
+    "reference": "The McLaren F1 is a legendary British supercar known for its central driving position, cutting-edge engineering, and record-breaking speed."
+}]
 dataset = Dataset.from_list(datasetList)
 
-# 6. Evaluate
+# ---- Evaluate ----
 scores = evaluate(dataset, metrics=metrics)
 print(scores)
 
+#log to csv
+timestamp = datetime.datetime.now().isoformat()
+csv_file = "evaluation_scores.csv"
 
 df = pd.DataFrame([{
     "timestamp": timestamp,
-    "question": datasetList[0]["question"],
-    "answer": datasetList[0]["answer"],
+    "question": query,
+    "answer": result["result"],
     "reference": datasetList[0]["reference"],
-    "faithfulness_score": scores["faithfulness"][0],
-    "answer_relevancy_score": scores["answer_relevancy"][0],
-    "context_recall": scores["context_recall"][0]
+    "faithfulness": scores["faithfulness"][0],
+    "answer_relevancy": scores["answer_relevancy"][0],
+    "context_recall": scores["context_recall"][0],
 }])
 
-# Append to CSV, write header only if file is new
 df.to_csv(csv_file, mode="a", header=not os.path.exists(csv_file), index=False)
-print(f"Logged to {csv_file}")
