@@ -6,7 +6,7 @@ import pickle
 from langchain_ollama import OllamaLLM, OllamaEmbeddings
 from langchain_chroma import Chroma
 from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import TextLoader#, PyMuPDFLoader
+from langchain_community.document_loaders import TextLoader, PyMuPDFLoader
 from langchain.chains import RetrievalQA
 from langchain.prompts import PromptTemplate
 
@@ -47,7 +47,17 @@ if os.path.exists(HASH_FILE):
 # ---- Load or Build Chroma DB ----
 if not os.path.exists(DB_DIR) or hash_changed:
     ext = os.path.splitext(BOOK_PATH)[1].lower()
-    loader = TextLoader(BOOK_PATH) #if ext == ".txt" else PyMuPDFLoader(BOOK_PATH)
+
+    if ext == ".txt":
+        loader = TextLoader(BOOK_PATH, encoding="utf-8")
+    elif ext == ".pdf":
+        loader = PyMuPDFLoader(BOOK_PATH)
+    else:
+        raise ValueError(f"❌ Unsupported file type: {ext}")    
+    docs = loader.load()
+    splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+    split_docs = splitter.split_documents(docs)
+    
     docs = loader.load()
 
     splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
