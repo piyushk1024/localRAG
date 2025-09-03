@@ -32,6 +32,8 @@ chroma/
 # Dataset output
 evaluation_log.csv
 
+evaluation_scores.csv
+
 #rough work lol
 scratch.py
 

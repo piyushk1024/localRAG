@@ -288,7 +288,3 @@ if __name__ == "__main__":
 
         ans = qa_cross_doc(q, domains=sel_domains, docs=sel_docs)
         print("AI:", ans, "\n")
-
-# for k in reg.keys():
-#     for kk in reg[k]:
-#         print (kk,reg[k][kk]['source'])
