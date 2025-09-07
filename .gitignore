@@ -50,3 +50,6 @@ doc_hash.pkl
 *.tmp
 *.bak
 .env
+
+# notes
+notes.md

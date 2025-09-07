@@ -32,8 +32,41 @@ MMR_K          = int(os.getenv("MMR_K"))
 MMR_FETCH_K    = int(os.getenv("MMR_FETCH_K"))
 PER_SOURCE_MAX = int(os.getenv("PER_SOURCE_MAX"))
 
-llm = OllamaLLM(model=LLM_MODEL, options={"gpu_layers": 999,
-                                               "num_ctx": 12288,})
+# Dynamically pick retriever parameters based on doc/chunk counts and token budget.
+def dynamic_search_kwargs(matched_docs, matched_chunks, avg_tokens, ctx_window=8192,
+                          system_tokens=300, query_tokens=50):
+
+    
+
+    # token budget for context
+    # for 8k window T = 8192 - 300 - 50 - 819   # (10% of 8192 ≈ 819)
+    # T // avg_tokens = 7023 // 200 = 35
+
+    T = ctx_window - system_tokens - query_tokens - int(0.1 * ctx_window)
+    k_budget = max(3, min(35, T // max(avg_tokens, 1)))
+
+    if matched_docs == 1:
+        lambda_mult, fetch_k, k = 0.2, min(40, matched_chunks), min(k_budget, 20)
+        per_doc_cap, page_window = None, 2
+    elif matched_docs <= 5:
+        lambda_mult, fetch_k, k = 0.3, min(60, matched_chunks), min(k_budget, 10)
+        per_doc_cap, page_window = 4, None
+    else:
+        lambda_mult, fetch_k, k = 0.45, min(120, matched_chunks), min(k_budget, 12)
+        per_doc_cap, page_window = 3, None
+
+    return {
+        "k": k,
+        "fetch_k": fetch_k,
+        "lambda_mult": lambda_mult,
+        "per_doc_cap": per_doc_cap,
+        "page_window": page_window
+    }
+
+
+llm = OllamaLLM(model=LLM_MODEL)
+                # options={"gpu_layers": 999,
+                                            #    "num_ctx": 12288,})
                                             #    "num_batch": 256,
                                             #    "temperature": 0.1}))
 embeddings = OllamaEmbeddings(model=EMBED_MODEL)
@@ -161,21 +194,58 @@ def ingest_all():
 
 # ---- STEP 4: Build RAG Chain ----
 # --- Retrieval / Synthesis ---
+# handler function for docnames
+
+def resolve_doc_filter(doc_filter, domain=None):
+    if not doc_filter:
+        return None
+
+    reg = load_registry()  # {domain: {doc_key: {path, source, ...}}}
+    domains = [domain] if domain else list(reg.keys())
+
+    want = set(doc_filter)                      
+    want_base = {os.path.basename(p) for p in want}
+
+    resolved = []
+    for d in domains:
+        for meta in (reg.get(d, {}) or {}).values():
+            path_ = meta.get("path")           # e.g. "Documents\\Cars\\MclarenF1.txt"
+            src_  = meta.get("source")         # e.g. "MclarenF1.txt"
+            if not path_:
+                continue
+            # match if user gave exact path, or filename equals source/basename(path)
+            if path_ in want or (src_ and src_ in want) or os.path.basename(path_) in want_base:
+                resolved.append(path_)
+    # de-dup, preserve order
+    resolved = list(dict.fromkeys(resolved))
+    return resolved or None
 
 def make_domain_retriever(domain: str, doc_filter: list | None = None):
     vs = build_vectorstore_for_domain(domain)
-    # Optional: filter to specific docs by doc_key or source
-    # where = {}
-    # if doc_filter:
-    #     where = {"source": {"$in": doc_filter}}
-    # return vs.as_retriever(
-    #     search_type="mmr",
-    #     search_kwargs={"k": MMR_K, "fetch_k": MMR_FETCH_K, "lambda_mult": 0.5, "filter": where}
-    # )
-    search_kwargs = {"k": MMR_K, "fetch_k": MMR_FETCH_K, "lambda_mult": 0.5}
+
+        # --- compute context about this domain ---
+    coll = vs._collection  # Chroma collection
+    matched_chunks = coll.count()
+    matched_docs = len(set([md["doc_key"] for md in coll.get(include=["metadatas"])["metadatas"] if "doc_key" in md]))
+    avg_tokens = 200  # crude estimate; replace with tiktoken count if available
+
+    # --- dynamic parameters ---
+    dyn = dynamic_search_kwargs(matched_docs, matched_chunks, avg_tokens)
+
+    search_kwargs = {
+        "k": dyn["k"],
+        "fetch_k": dyn["fetch_k"],
+        "lambda_mult": dyn["lambda_mult"]
+    }   
+
+    # search_kwargs = {"k": MMR_K, "fetch_k": MMR_FETCH_K, "lambda_mult": 0.5}
     if doc_filter:
-        search_kwargs["filter"] = {"source": {"$in": doc_filter}}
-    return vs.as_retriever(search_type="mmr", search_kwargs=search_kwargs)
+        resolved = resolve_doc_filter(doc_filter, domain)   
+        # print (resolved)  
+        search_kwargs["filter"] = {"source": {"$in": resolved}}
+
+    
+    return vs.as_retriever(search_type="mmr", search_kwargs=search_kwargs),dyn["per_doc_cap"]
 
 MAP_PROMPT = PromptTemplate(
     input_variables=["source", "chunks", "question"],
@@ -198,29 +268,31 @@ REDUCE_PROMPT = PromptTemplate(
 def qa_cross_doc(question: str, domains: list[str] | None = None, docs: list[str] | None = None) -> str:
     # domains default → all
     domains = domains or allDomains
-    # gather hits from each selected domain
+    # gather hits from each selected domain    
     hits = []
     for d in domains:
-        r = make_domain_retriever(d, doc_filter=docs)
+        r,per_doc_cap = make_domain_retriever(d, doc_filter=docs)
         try:
             hits.extend(r.invoke(question))
         except Exception:
             # empty or non-existent domain index
             continue
-
+    
     if not hits:
         return "No relevant passages found."
 
     # group by source (filename) to preserve boundaries; cap per-source
     by_src = defaultdict(list)
     for h in hits:
+        # print (h.metadata)
         by_src[h.metadata.get("source", "unknown")].append(h)
 
     # build per-source map answers
     per_src_answers = []
     for src, items in by_src.items():
-        # keep top-N passages per source
-        items = items[:PER_SOURCE_MAX]
+        # keep top-N passages per source - shifting to make_domain_retriever
+        if per_doc_cap:
+            items = items[:per_doc_cap]
         block = "\n---\n".join([it.page_content for it in items])
         map_prompt = MAP_PROMPT.format(source=src, chunks=block, question=question)
         ans = llm.invoke(map_prompt)
@@ -233,7 +305,7 @@ def qa_cross_doc(question: str, domains: list[str] | None = None, docs: list[str
 
 def getAllNames() -> list[list[str],list[str]]: #returns list of all domains and files
     reg = load_registry()
-    print (reg)
+    # print (reg)
     domainlist = sorted(reg.keys())
     filelist = []
     for domain in domainlist:
@@ -285,6 +357,9 @@ if __name__ == "__main__":
                     sel_domains = [s.strip() for s in seg.split(":",1)[1].split(",") if s.strip()]
                 if seg.startswith("@docs:"):
                     sel_docs = [s.strip() for s in seg.split(":",1)[1].split(",") if s.strip()]
-
-        ans = qa_cross_doc(q, domains=sel_domains, docs=sel_docs)
+        
+        ans = qa_cross_doc(q, domains=sel_domains, docs=sel_docs)        
         print("AI:", ans, "\n")
+# @docs:Apollo_13.pdf summarise the doc(s)
+# @domains:Space summarise the doc(s)
+# summarise the doc(s)
