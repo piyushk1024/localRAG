@@ -105,6 +105,57 @@ def build_vectorstore_for_domain(domain: str) -> Chroma:
     os.makedirs(persist_dir, exist_ok=True)
     return Chroma(persist_directory=persist_dir, embedding_function=embeddings) 
 
+# GUI Helper functions:
+
+def get_registry() -> dict:
+    return load_registry()
+
+def registry_rows() -> list[dict]:
+    reg = load_registry()
+    rows = []
+    for domain, entries in (reg or {}).items():
+        for doc_key, meta in (entries or {}).items():
+            rows.append({
+                "domain": domain,
+                "doc_key": doc_key,
+                "source": meta.get("source"),
+                "path": meta.get("path"),
+                "version": meta.get("version"),
+            })
+    return rows
+
+# def vector_count_domain(domain: str) -> int | None:
+#     vs = build_vectorstore_for_domain(domain)
+#     return count_vectors(vs)
+
+# def doc_chunk_count(domain: str, doc_key: str) -> int:
+#     vs = build_vectorstore_for_domain(domain)
+#     coll = vs._collection
+#     try:
+#         res = coll.get(where={"doc_key": doc_key}, include=[])
+#         return len(res.get("ids", []))
+#     except Exception:
+#         md = coll.get(include=["metadatas"]).get("metadatas", [])
+#         return sum(1 for m in md if m.get("doc_key") == doc_key)
+
+def purge_vectors(domain: str, doc_key: str) -> dict:
+    vs = build_vectorstore_for_domain(domain)
+    try:
+        vs.delete(where={"doc_key": doc_key})
+        return {"ok": True, "msg": "Vectors purged"}
+    except Exception as e:
+        return {"ok": False, "msg": f"Purge failed: {e}"}
+
+def remove_registry_entry(domain: str, doc_key: str) -> dict:
+    reg = load_registry()
+    if domain not in reg or doc_key not in reg[domain]:
+        return {"ok": False, "msg": "Entry not found"}
+    del reg[domain][doc_key]
+    if not reg[domain]:
+        del reg[domain]
+    save_registry(reg)
+    return {"ok": True, "msg": "Registry entry removed"}
+
 
 # ---- STEP 3: Create or Load Vector DB ----
 def load_and_split(path: str, domain: str, doc_key: str, version: str):

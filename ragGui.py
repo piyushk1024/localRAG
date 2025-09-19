@@ -3,6 +3,9 @@ import os, sys
 from dotenv import load_dotenv
 import streamlit as st
 import BasicRag as BR
+import ragEvaluation as evaluator
+import pandas as pd
+import datetime
 
 load_dotenv()
 
@@ -80,12 +83,12 @@ with tab_ask:
 
     # ---- Retrieval knobs (guarded; only set if present in BR) ----
 
-    st.markdown("**Retrieval (MMR) knobs**")
+    st.markdown("**Retrieval (MMR) knobs (Dynamic adjusted now)**")
     col1, col2, col3, col4 = st.columns(4)
-    with col1:  k = st.slider("k", 1, 20, int(os.getenv("MMR_K", 8)))
-    with col2:  fetch_k = st.slider("fetch_k", 1, 50, int(os.getenv("MMR_FETCH_K", 20)))
-    with col3:  per_src = st.slider("per-source", 1, 10, int(os.getenv("PER_SOURCE_MAX", 4)))
-    with col4:  lambda_mult = st.slider("lambda", 0.0, 1.0, float(os.getenv("LAMBDA_MULT", 0.5)))
+    with col1:  k = st.slider("k", 1, 20, int(os.getenv("MMR_K", 8)),disabled=True)
+    with col2:  fetch_k = st.slider("fetch_k", 1, 50, int(os.getenv("MMR_FETCH_K", 20)),disabled=True)
+    with col3:  per_src = st.slider("per-source", 1, 10, int(os.getenv("PER_SOURCE_MAX", 4)),disabled=True)
+    with col4:  lambda_mult = st.slider("lambda", 0.0, 1.0, float(os.getenv("LAMBDA_MULT", 0.5)),disabled=True)
 
     # Apply if attributes exist
     if hasattr(BR, "MMR_K"): BR.MMR_K = int(k)
@@ -109,9 +112,103 @@ with tab_ask:
 with tab_registry:
     st.subheader("Registry / Vectors")
     st.caption("View registry JSON and per-domain vector counts.")
-    st.write("TODO: load & display registry, count vectors")
 
-with tab_eval:
-    st.subheader("Evaluate")
-    st.caption("Single-question RAGAS metrics + CSV log.")
-    st.write("TODO: question + reference inputs, metrics, CSV append")
+    reg = BR.get_registry()
+    if not reg:
+        st.info("Registry empty. Ingest documents first.")
+    else:
+        all_domains = sorted(list(reg.keys()))
+        dom_sel = st.multiselect(
+            "Domains (optional)", 
+            options=all_domains, 
+            default=all_domains,
+            key="registry_domains"
+        )
+
+        rows = []
+        for currDomain in dom_sel:
+            for doc_key, meta in reg[currDomain].items():
+                rows.append({
+                    "domain": currDomain,   # add domain here
+                    "doc_key": doc_key,
+                    "source": meta.get("source"),
+                    "version": meta.get("version"),
+                    "path": meta.get("path"),
+                })
+
+        df = pd.DataFrame(rows, columns=["domain", "source", "doc_key", "version", "path"])
+        st.dataframe(df, use_container_width=True, height=360)
+
+        if rows:
+            st.markdown("### Registry Actions")
+            # Select a single domain + doc key for destructive actions
+            sel_domain = st.selectbox("Select domain", dom_sel, key="reg_action_domain")
+            doc_keys = [r["doc_key"] for r in rows if r["domain"] == sel_domain]  # compare against sel_domain, not dom_sel
+            sel_doc_key = st.selectbox("Select doc_key", doc_keys, key="reg_action_doc_key")
+
+            c1, c2 = st.columns(2)
+            with c1:
+                confirm_purge = st.checkbox("Confirm purge vectors", key="confirm_purge")
+                if st.button("Purge vectors", type="primary", use_container_width=True, disabled=not confirm_purge, key="btn_purge"):
+                    res = BR.purge_vectors(sel_domain, sel_doc_key)
+                    (st.success if res.get("ok") else st.error)(res.get("msg"))
+
+            with c2:
+                confirm_remove = st.checkbox("Confirm remove entry", key="confirm_remove")
+                if st.button("Remove registry entry", use_container_width=True, disabled=not confirm_remove, key="btn_remove"):
+                    res = BR.remove_registry_entry(sel_domain, sel_doc_key)
+                    (st.success if res.get("ok") else st.error)(res.get("msg"))
+
+
+
+with tab_eval:    
+    st.subheader("RAG Evaluation (RAGAS)")
+    st.caption("Run a one-off evaluation on your vector store and view metrics.")
+
+    # Inputs
+    q = st.text_area("Question", value=os.getenv("EVAL_QUERY", ""), height=100)
+    ref = st.text_area("Reference Answer (optional)", value=os.getenv("EVAL_REFERENCE", ""), height=80)
+
+    # Domain & doc selection (same style as Registry/Ask)
+    reg = BR.get_registry()
+    all_domains = sorted(reg.keys())
+    dom_sel = st.multiselect("Domains", options=all_domains, default=all_domains, key="eval_domains")
+
+    # Optional doc filter
+    docs_available = []
+    for d in dom_sel:
+        docs_available.extend([meta["source"] for meta in reg[d].values()])
+    doc_sel = st.multiselect("Docs (optional)(Non functional, WIP)", options=docs_available, key="eval_docs",disabled=True)
+
+    if st.button("Run Evaluation", type="primary"):
+        with st.spinner("Running QA + RAGAS evaluation..."):
+            answer, contexts, scores = evaluator.run_evaluation(
+                question=q, reference=ref, domains=dom_sel, docs=doc_sel or None
+            )
+        st.markdown("### Final Answer")
+        st.write(answer)
+
+        st.markdown("### Contexts Used")
+        for c in contexts:
+            st.markdown(f"- {c[:200]}...")
+
+        st.markdown("### Metrics")
+        st.write({
+            "faithfulness": scores["faithfulness"][0],
+            "answer_relevancy": scores["answer_relevancy"][0],
+            "context_recall": scores["context_recall"][0]
+        })
+
+        if st.checkbox("Append to CSV log", value=True):
+            pd.DataFrame([{
+                "timestamp": datetime.datetime.now().isoformat(),
+                "question": q,
+                "answer": answer,
+                "reference": ref,
+                "faithfulness": scores["faithfulness"][0],
+                "answer_relevancy": scores["answer_relevancy"][0],
+                "context_recall": scores["context_recall"][0],
+            }]).to_csv(os.getenv("CSV_LOG","evaluation_scores.csv"),
+                      mode="a", header=not os.path.exists(os.getenv("CSV_LOG","evaluation_scores.csv")), index=False)
+            st.success("Metrics appended to log.")
+

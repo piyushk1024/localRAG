@@ -151,5 +151,27 @@ def main():
     pd.DataFrame([row]).to_csv(CSV_LOG, mode="a", header=not os.path.exists(CSV_LOG), index=False)
     print(f"\nAppended metrics → {CSV_LOG}")
 
+# helper function for UI
+def run_evaluation(question: str, reference: str = None, domains=None, docs=None):
+    answer, contexts = qa_cross_doc(question, domains=domains, docs=docs)
+
+    wrapped_llm = LangchainLLMWrapper(llm)
+    wrapped_emb = LangchainEmbeddingsWrapper(embeddings)
+    metrics = [answer_relevancy, faithfulness, context_recall]
+    for m in metrics:
+        m.llm = wrapped_llm
+        m.embeddings = wrapped_emb
+        m.init(RunConfig())
+
+    dataset = Dataset.from_list([{
+        "question": question,
+        "answer": answer,
+        "contexts": contexts,
+        "reference": reference or ""
+    }])
+
+    scores = evaluate(dataset, metrics=metrics)
+    return answer, contexts, scores
+
 if __name__ == "__main__":
     main()
