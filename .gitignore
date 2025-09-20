@@ -53,3 +53,8 @@ doc_hash.pkl
 
 # notes
 notes.md
+
+# git test files
+git_history.txt
+git_log_patch.txt
+git_log_stat.txt
